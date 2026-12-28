@@ -7,7 +7,7 @@ HTTPS goes through Blood's own TLS and cryptography, which its authors mark as u
 ## Use
 
 ```blood
-Dep { name: "s3", source: .Git { url: "file:///Volumes/Code/repos/blood-s3", rev: "COMMIT" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "s3", source: .Git { url: "https://github.com/benallfree/blood-s3.git", rev: "COMMIT" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 ```blood
@@ -39,4 +39,8 @@ tests/minio.sh
 
 The second starts a MinIO server on 127.0.0.1 with made-up keys, runs the live test and stops the server. It needs `minio` and `mc`.
 
-The signing and request code comes from BloodBase, which ports PocketBase's file storage. See [NOTICE](NOTICE).
+It has been tested with MinIO over `http://`, not with AWS or over HTTPS.
+
+## License
+
+[MIT](LICENSE). The signing and request code began in a Blood port of [PocketOne](https://github.com/pocketonehq/pocketone), and parts of it come from PocketBase, also under the MIT License; see [NOTICE](NOTICE).
