@@ -1,3 +1,42 @@
 # s3
 
-A Blood package. The first version is on the branch `first-version`.
+A client for S3 and services with the same API, for Blood 0.0.25: whole and multipart uploads, reads, ranges, copies, deletes, lists and presigned addresses. Requests are signed with AWS Signature Version 4.
+
+HTTPS goes through Blood's own TLS and cryptography, which its authors mark as unaudited and not for production.
+
+## Use
+
+```blood
+Dep { name: "s3", source: .Git { url: "file:///Volumes/Code/repos/blood-s3", rev: "COMMIT" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
+
+```blood
+let b = s3.Bucket { name: "backups", zone: "us-east-1", endpoint: "https://s3.us-east-1.amazonaws.com", access_key, secret_key }
+s3.put(b, "a/b.txt", b"hello", s3.PutOptions { content_type: "text/plain" })?
+let data = s3.get(b, "a/b.txt")?
+for x in s3.list(b, "a/")? { std.sys.Stdio.eprintln("${x.key} ${x.size}") }
+```
+
+Functions need `std.sys.Clock` and `http.Client`, and the program chooses the client:
+
+- `http.Client.Host` allows HTTPS only.
+- For a service on this machine, provide `http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })` and set `path_style` on the bucket.
+- For retries, add Blood's `http.Client.Retry` layer. This package sends each request once.
+
+`put` and `put_file` upload in parts from `part_size` (8 MiB). `Upload` does the same step by step, for data that is made while it is sent. `Failed` has the HTTP status, the service's code and its message, and `is_missing` says whether the object isn't there.
+
+Reads hold the whole object in memory, up to 4 GiB; use `get_range` for larger ones. Parts go up one after another.
+
+## Test
+
+```bash
+blood test
+```
+
+```bash
+tests/minio.sh
+```
+
+The second starts a MinIO server on 127.0.0.1 with made-up keys, runs the live test and stops the server. It needs `minio` and `mc`.
+
+The signing and request code comes from BloodBase, which ports PocketBase's file storage. See [NOTICE](NOTICE).

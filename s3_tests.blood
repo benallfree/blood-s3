@@ -1,0 +1,102 @@
+namespace s3
+
+// The signatures were made with PocketBase's Go code; they come with BloodBase's tests.
+
+priv fn bucket() -> Bucket {
+    Bucket { name: "test_bucket", zone: "test_region", endpoint: "http://example.com", access_key: "123", secret_key: "abc" }
+}
+
+priv fn headers(list: [(str, str)]) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for (name, value) in list { let _ = try out.set(name, value) }
+    out
+}
+
+test "signatures match those of PocketBase" {
+    let now = "20250102T150405Z"
+    let usual: Vec<(str, str)> = [("host", "test_bucket.example.com"), ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"), ("x-amz-date", now.clone())]
+    let other = bucket()
+    other.access_key = "456"
+    other.secret_key = "def"
+    let end = "/20250102/test_region/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+    assert signature(bucket(), "GET", "/test", "", usual, now) == "AWS4-HMAC-SHA256 Credential=123${end}ea093662bc1deef08dfb4ac35453dfaad5ea89edf102e9dd3b7156c9a27e4c1f"
+    let path = escape_path("/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.~!@&*():=$$()")
+    let query = canonical_query([("a", "1"), ("@b", "@2")])
+    assert query == "%40b=%402&a=1"
+    assert signature(other, "GET", path, query, usual, now) == "AWS4-HMAC-SHA256 Credential=456${end}9458a033554f52913801b3de16f54409b36ed25c6da3aed14e64439500e2c5e1"
+}
+
+test "the signature AWS documents for a GET with a range" {
+    // docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html, "GET Object"
+    let b = Bucket { name: "examplebucket", zone: "us-east-1", endpoint: "https://s3.amazonaws.com", access_key: "AKIAIOSFODNN7EXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let (scheme, host, path) = place(b, "test.txt")
+    assert scheme == "https" && host == "examplebucket.s3.amazonaws.com" && path == "/test.txt"
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let got = signature(b, "GET", path, "", [("host", host), ("range", "bytes=0-9"), ("x-amz-content-sha256", empty), ("x-amz-date", "20130524T000000Z")], "20130524T000000Z")
+    assert got.ends_with("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+}
+
+test "the presigned address AWS documents" {
+    // docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
+    let b = Bucket { name: "examplebucket", zone: "us-east-1", endpoint: "https://s3.amazonaws.com", access_key: "AKIAIOSFODNN7EXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let url = presign_get(b, "test.txt", 86400, std.time.parse_rfc3339("2013-05-24T00:00:00Z")?, [])?
+    assert url.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+}
+
+test "XML text" {
+    assert unescape_xml("a&amp;b &lt;&gt;&quot;&apos;&#39;&#x41; &nope; & x") == "a&b <>\"''A &nope; & x"
+    assert element("<A><Key>x&amp;y</Key></A>", "Key", 0) == .Some("x&y")
+    assert element("<A><Key>x", "Key", 0).is_none()
+}
+
+test "a bucket needs its settings and a request its key" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200 })) } {
+        let b = bucket()
+        b.secret_key = ""
+        assert (try get(b, "a")).is_err()
+        assert (try get(bucket(), "")).is_err()
+        assert (try delete(bucket(), "")).is_err()
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+test "refusals say what the service said" {
+    let body = "<Error><Code>AccessDenied</Code><Message>No &amp; no</Message></Error>"
+    let config = http.ClientStubConfig.empty()
+        .with_route(.text(.Get, .Target { target: "/gone" }, 404, "<Error><Code>NoSuchKey</Code></Error>"))
+        // Copies can fail with status 200.
+        .with_default_reply(.Ok { status: 200, body: std.bytes.of_str(body) })
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let .Err(gone) = try get(bucket(), "gone") else { fail failed("found") }
+        assert gone.is_missing() && gone.status == 404 && gone.code == "NoSuchKey"
+        let .Err(no) = try copy_object(bucket(), "a", "b") else { fail failed("copied") }
+        assert !no.is_missing() && no.code == "AccessDenied" && no.message == "status 200, AccessDenied: No & no"
+        assert (try list(bucket(), "")).is_err()
+    }
+}
+
+/// Uploads 7 bytes in parts of 3; the second part gets `second`. Returns the requests and whether it worked.
+priv fn upload(second: u16) -> (Vec<http.ClientRequest>, bool) needs { std.sys.Clock } {
+    let config = http.ClientStubConfig.empty()
+        .with_route(.text(.Post, .Target { target: "/k?uploads=" }, 200, "<X><UploadId>id&amp;1</UploadId></X>"))
+        .with_route(.text(.Post, .Target { target: "/k?uploadId=id%261" }, 200, "<Done></Done>"))
+        .with_default_reply(.Ok { status: 204 })
+    for n in 1..4 { config = (move config).with_route(.ok(.Put, .Target { target: "/k?partNumber=$n&uploadId=id%261" }, if n == 2 { second } else { 200 }, headers([("ETag", "\"etag$n\"")]), [])) }
+    provide { http.Client.Stub(move config) } {
+        let b = bucket()
+        b.part_size = 3
+        let done = try put(b, "k", b"abcdefg", PutOptions {})
+        (http.ClientStubCtrl.requests(), done.is_ok())
+    }
+}
+
+test "uploads in parts are finished, or dropped when a part fails" {
+    provide { std.sys.Host } {
+        let (all, ok) = upload(200)
+        assert ok && all.len() == 5
+        let sent = match all[4].body { http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data), _ => "" }
+        assert sent.contains("<Part><PartNumber>3</PartNumber><ETag>&#34;etag3&#34;</ETag></Part>")
+        let (some, worked) = upload(500)
+        assert !worked && some[some.len() - 1].method is .Delete && some[some.len() - 1].url.ends_with("?uploadId=id%261")
+    }
+}

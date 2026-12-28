@@ -1,0 +1,318 @@
+/// A client for S3 and services with the same API: whole and multipart uploads, reads, copies, deletes and lists.
+// Taken from BloodBase (PocketOne in Blood), src/storage.blood, which ports PocketBase's tools/filesystem. See NOTICE.
+namespace s3
+
+/// A bucket and the access to it.
+pub struct Bucket {
+    pub name: str
+    /// The region, such as `us-east-1`. (`region` is a word of the language.)
+    pub zone: str
+    /// Such as `https://s3.us-east-1.amazonaws.com`. Without a scheme it is `https`.
+    pub endpoint: str
+    pub access_key: str
+    pub secret_key: str
+    /// Goes with temporary keys.
+    pub session_token: str = ""
+    /// Whether the bucket goes in the path instead of the host name.
+    pub path_style: bool = false
+    /// Whether the signature covers the body. S3 needs it over plain HTTP.
+    pub sign_body: bool = false
+    /// Uploads of this size or more go up in parts of this size. S3 wants at least 5 MiB for every part but the last,
+    /// and takes 10,000 parts.
+    pub part_size: u64 = 8_388_608
+}
+
+/// Why a request failed.
+@derive(Eq, Show)
+pub struct Failed {
+    /// The HTTP status, or 0 when there was no answer.
+    pub status: u16
+    /// The service's code, such as `NoSuchKey`, or empty.
+    pub code: str
+    pub message: str
+    /// The body of the answer.
+    pub body: str
+}
+
+/// Whether the object or the bucket isn't there.
+pub fn Failed.is_missing(e: Failed) -> bool {
+    e.status == 404 || e.code == "NoSuchKey" || e.code == "NoSuchBucket" || e.code == "NotFound"
+}
+
+fn failed(message: str) -> Failed { Failed { status: 0, code: "", message: message.clone(), body: "" } }
+
+/// What the service knows about an object.
+@derive(Eq, Show)
+pub struct Info {
+    pub size: u64
+    pub content_type: str
+    pub etag: str
+    pub modified: std.time.Timestamp
+    /// The `x-amz-meta-` headers, without that prefix and in small letters.
+    pub metadata: Vec<(str, str)>
+}
+
+/// An object in a list.
+@derive(Eq, Show)
+pub struct Item {
+    pub key: str
+    pub size: u64
+    pub etag: str
+    pub modified: std.time.Timestamp
+}
+
+/// What is kept with an uploaded object.
+pub struct PutOptions {
+    pub content_type: str = "application/octet-stream"
+    /// Kept as `x-amz-meta-` headers. Names are in small letters.
+    pub metadata: Vec<(str, str)> = []
+}
+
+/// The largest answer that is read into memory.
+const MAX_ANSWER: u64 = 4_294_967_296
+
+fn Bucket.check(b: Bucket) fails { Failed } {
+    let missing = if b.name == "" { "bucket name" } else if b.endpoint == "" { "endpoint" } else if b.zone == "" { "region" }
+        else if b.access_key == "" { "access key" } else if b.secret_key == "" { "secret key" } else { "" }
+    if missing != "" { fail failed("the $missing is missing") }
+}
+
+/// Signs and sends a request.
+fn send(b: Bucket, method: http.Method, key: str, query: Vec<(str, str)>, headers: Vec<(str, str)>, data: [u8]) -> http.ClientResponse needs { std.sys.Clock, http.Client } fails { Failed } {
+    b.check()?
+    let (scheme, host, path) = place(b, key)
+    let asked = canonical_query(query)
+    let now = stamp(std.sys.Clock.wall())
+    let sum = if b.sign_body { std.enc.hex_str(std.crypto.sha256(data)) } else { "UNSIGNED-PAYLOAD" }
+    let signed: Vec<(str, str)> = [("host", host.clone()), ("x-amz-content-sha256", sum), ("x-amz-date", now.clone())]
+    if b.session_token != "" { signed.push(("x-amz-security-token", b.session_token.clone())) }
+    let plain: Vec<(str, str)> = [("accept-encoding", "identity")]
+    for (name, value) in headers {
+        if name == "content-type" || name.starts_with("x-amz-") { signed.push((name.clone(), value.clone())) } else { plain.push((name.clone(), value.clone())) }
+    }
+    signed.sort_by({ x, y => std.text.cmp(x.0, y.0) })
+    let verb = match method { .Get => "GET", .Head => "HEAD", .Put => "PUT", .Post => "POST", _ => "DELETE" }
+    plain.push(("authorization", signature(b, verb, path, asked, signed, now)))
+    let url = "$scheme://$host$path${if asked == "" { "" } else { "?$asked" }}"
+    let req = request(method, url, signed, plain, data)?
+    let answer = http.Client.execute(req) catch { e => fail failed("$verb $scheme://$host$path: ${e.describe()}") }
+    if answer.status < 200 || answer.status >= 300 { fail refusal(answer.status, std.text.from_utf8_lossy(answer.body)) }
+    answer
+}
+
+fn request(method: http.Method, url: str, signed: Vec<(str, str)>, plain: Vec<(str, str)>, data: [u8]) -> http.ClientRequest fails { Failed } {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 60_000 })
+        .with_max_response_bytes(MAX_ANSWER)
+    for list in [signed.view_of(), plain.view_of()] {
+        for (name, value) in list {
+            // The client sends the host itself.
+            if name == "host" { continue }
+            req = (move req).with_header(name, value) catch { _ => fail failed("the header $name has characters that can't be sent") }
+        }
+    }
+    if data.len() > 0 { (move req).with_bytes_body(data.to_vec()) } else { req }
+}
+
+/// What an answer that isn't a success says.
+fn refusal(status: u16, body: str) -> Failed {
+    let code = element(body, "Code", 0) ?? ""
+    let text = element(body, "Message", 0) ?? ""
+    let message = "status $status"
+    if code != "" { message.push(", $code") }
+    if text != "" { message.push(": $text") }
+    Failed { status, code, message, body: body.clone() }
+}
+
+/// S3 can answer 200 and then report an error in the body, for copies and finished multipart uploads.
+fn refuse_error_body(r: http.ClientResponse) fails { Failed } {
+    let body = std.text.from_utf8_lossy(r.body)
+    if body.contains("<Error>") { fail refusal(r.status, body) }
+}
+
+fn upload_headers(o: PutOptions) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("content-type", o.content_type.clone())]
+    for (name, value) in o.metadata { out.push(("x-amz-meta-$name", value.clone())) }
+    out
+}
+
+/// Stores `data` under `key`, in parts when it is as large as the bucket's `part_size`.
+pub fn put(b: Bucket, key: str, data: [u8], o: PutOptions) needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" { fail failed("the key is empty") }
+    if data.len() < b.part_size {
+        let _ = send(b, .Put, key, [], upload_headers(o), data)?
+        return
+    }
+    let u = Upload.start(b, key, o)?
+    errdefer { u.abort(b) }
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + b.part_size, data.len())
+        u.part(b, data[at..to])?
+        at = to
+    }
+    u.finish(b)?
+}
+
+/// Stores the file at `path` under `key`. It holds one part in memory at a time.
+pub fn put_file(b: Bucket, key: str, path: str, o: PutOptions) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { Failed, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size < b.part_size { return put(b, key, std.sys.Fs.read_exact_at(fd, 0, size)?, o)? }
+    let u = Upload.start(b, key, o)?
+    errdefer { u.abort(b) }
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(b.part_size, size - at)
+        u.part(b, std.sys.Fs.read_exact_at(fd, at, n)?)?
+        at += n
+    }
+    u.finish(b)?
+}
+
+/// A multipart upload. Nothing is stored under the key until [[Upload.finish]].
+pub struct Upload {
+    priv key: str
+    priv id: str
+    priv etags: Vec<str>
+}
+
+pub fn Upload.start(b: Bucket, key: str, o: PutOptions) -> Upload needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" { fail failed("the key is empty") }
+    let r = send(b, .Post, key, [("uploads", "")], upload_headers(o), [])?
+    let .Some(id) = element(std.text.from_utf8_lossy(r.body), "UploadId", 0) else { fail failed("the service gave no upload id") }
+    Upload { key: key.clone(), id, etags: [] }
+}
+
+/// Sends the next part.
+pub fn Upload.part(mut u: Upload, b: Bucket, data: [u8]) needs { std.sys.Clock, http.Client } fails { Failed } {
+    let n = u.etags.len() + 1
+    let r = send(b, .Put, u.key, [("partNumber", "$n"), ("uploadId", u.id.clone())], [], data)?
+    let .Some(etag) = r.header("ETag") else { fail failed("the service gave no ETag for part $n") }
+    u.etags.push(etag)
+}
+
+/// Joins the parts into the object.
+pub fn Upload.finish(u: Upload, b: Bucket) needs { std.sys.Clock, http.Client } fails { Failed } {
+    let list: str = "<CompleteMultipartUpload>"
+    for i in 0..u.etags.len() {
+        list.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${u.etags[i].replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&#34;")}</ETag></Part>")
+    }
+    list.push("</CompleteMultipartUpload>")
+    refuse_error_body(send(b, .Post, u.key, [("uploadId", u.id.clone())], [("content-type", "application/xml")], std.bytes.of_str(list))?)?
+}
+
+/// Drops the parts that were sent. A failure is ignored; S3's lifecycle rules can remove what is left.
+pub fn Upload.abort(u: Upload, b: Bucket) needs { std.sys.Clock, http.Client } {
+    let _ = try send(b, .Delete, u.key, [("uploadId", u.id.clone())], [], [])
+}
+
+/// Reads a whole object.
+pub fn get(b: Bucket, key: str) -> Vec<u8> needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" { fail failed("the key is empty") }
+    send(b, .Get, key, [], [], [])?.body
+}
+
+/// Reads the bytes from `start` up to `end`, which has to be inside the object.
+pub fn get_range(b: Bucket, key: str, start: u64, end: u64) -> Vec<u8> needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" { fail failed("the key is empty") }
+    if end <= start { return [] }
+    let r = send(b, .Get, key, [], [("range", "bytes=$start-${end - 1}")], [])?
+    // Some services send the whole object.
+    if r.status == 200 && r.body.len() >= end { return r.body[start..end].to_vec() }
+    if r.body.len() != end - start { fail failed("the service sent ${r.body.len()} bytes instead of ${end - start}") }
+    r.body
+}
+
+pub fn head(b: Bucket, key: str) -> Info needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" { fail failed("the key is empty") }
+    let r = send(b, .Head, key, [], [], [])?
+    let metadata: Vec<(str, str)> = []
+    for h in r.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if name.starts_with("x-amz-meta-") { metadata.push((name[11..name.len()].clone(), r.header(h.name) ?? "")) }
+    }
+    Info {
+        size: std.num.parse_u64(r.header("Content-Length") ?? "") ?? 0
+        content_type: r.header("Content-Type") ?? ""
+        etag: r.header("ETag") ?? ""
+        modified: http.parse_date_at(r.header("Last-Modified") ?? "", std.sys.Clock.wall()) ?? std.time.Timestamp { ns: 0 }
+        metadata
+    }
+}
+
+/// Copies an object inside the bucket, with its content type and metadata.
+pub fn copy_object(b: Bucket, key: str, to: str) needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" || to == "" { fail failed("the key is empty") }
+    refuse_error_body(send(b, .Put, to, [], [("x-amz-copy-source", "${escape(b.name)}/${escape_path(key)}")], [])?)?
+}
+
+/// Deletes an object. S3 also reports success when there was none.
+pub fn delete(b: Bucket, key: str) needs { std.sys.Clock, http.Client } fails { Failed } {
+    if key == "" { fail failed("the key is empty") }
+    let _ = send(b, .Delete, key, [], [], [])?
+}
+
+/// Every object whose key starts with `prefix`, in the order of their keys.
+pub fn list(b: Bucket, prefix: str) -> Vec<Item> needs { std.sys.Clock, http.Client } fails { Failed } {
+    let out: Vec<Item> = []
+    let next = ""
+    loop {
+        let query: Vec<(str, str)> = [("list-type", "2"), ("max-keys", "1000"), ("prefix", prefix.clone())]
+        if next != "" { query.push(("continuation-token", next.clone())) }
+        let xml = std.text.from_utf8_lossy(send(b, .Get, "", query, [], [])?.body)
+        if !xml.contains("<ListBucketResult") { fail failed("the service's answer isn't a list of objects") }
+        let at: u64 = 0
+        loop {
+            at = std.text.find_from(xml, "<Contents>", at) ?? break
+            let end = std.text.find_from(xml, "</Contents>", at) ?? fail failed("the list of objects is cut short")
+            let one = xml[at..end].clone()
+            let .Some(key) = element(one, "Key", 0) else { fail failed("an object in the list has no key") }
+            out.push(Item {
+                key
+                size: std.num.parse_u64(element(one, "Size", 0) ?? "") ?? 0
+                etag: element(one, "ETag", 0) ?? ""
+                modified: std.time.parse_rfc3339(element(one, "LastModified", 0) ?? "") ?? std.time.Timestamp { ns: 0 }
+            })
+            at = end
+        }
+        let after = element(xml, "NextContinuationToken", 0) ?? ""
+        if after == "" { return out }
+        if after == next { fail failed("the service sent the same page of the list twice") }
+        next = after
+    }
+}
+
+/// The text of the first `<tag>` after `at`.
+fn element(xml: str, tag: str, at: u64) -> Option<str> {
+    let start = (std.text.find_from(xml, "<$tag>", at) ?? return .None) + tag.len() + 2
+    let end = std.text.find_from(xml, "</$tag>", start) ?? return .None
+    .Some(unescape_xml(xml[start..end]))
+}
+
+/// Replaces XML's five named entities and its numbered ones.
+fn unescape_xml(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let amp = std.text.find_from(s, "&", at) ?? break
+        let end = std.text.find_from(s, ";", amp) ?? break
+        out.push(s[at..amp])
+        let name = s[amp + 1..end].clone()
+        let code: Option<u64> = match name {
+            "amp" => .Some(38)
+            "lt" => .Some(60)
+            "gt" => .Some(62)
+            "quot" => .Some(34)
+            "apos" => .Some(39)
+            _ => if name.starts_with("#x") || name.starts_with("#X") { (try std.num.parse_u64_radix(name[2..name.len()].clone(), 16)).ok() }
+                else if name.starts_with("#") { (try std.num.parse_u64(name[1..name.len()].clone())).ok() }
+                else { .None }
+        }
+        if code is .Some(c) && (c < 0xd800 || (c > 0xdfff && c <= 0x10ffff)) { out.push_scalar(c.to_u32()) } else { out.push(s[amp..end + 1]) }
+        at = end + 1
+    }
+    out.push(s[at..s.len()])
+    out
+}

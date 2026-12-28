@@ -1,0 +1,106 @@
+/// AWS Signature Version 4, and the addresses it signs.
+// Taken from BloodBase (PocketOne in Blood), src/storage.blood, which ports PocketBase's tools/filesystem. See NOTICE.
+namespace s3
+
+/// Percent-encodes everything but letters, digits, `-`, `.`, `_` and `~`.
+fn escape(s: str) -> str {
+    let out: str = ""
+    for c in std.bytes.of_str(s) {
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push("%${std.enc.hex_str_in([c], .Upper)}")
+        }
+    }
+    out
+}
+
+/// Percent-encodes a path and keeps its slashes.
+fn escape_path(s: str) -> str { escape(s).replace("%2F", "/") }
+
+/// The scheme, host and path of a key.
+fn place(b: Bucket, key: str) -> (str, str, str) {
+    let host = b.endpoint.clone()
+    while host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    let scheme = "https"
+    if host.starts_with("https://") {
+        host = host[8..host.len()].clone()
+    } else if host.starts_with("http://") {
+        host = host[7..host.len()].clone()
+        scheme = "http"
+    }
+    let cut = std.text.find(host, "/") ?? host.len()
+    let base = host[cut..host.len()].clone()
+    host = host[0..cut].clone()
+    let path = escape_path(key)
+    if b.path_style { (scheme, host, "$base/${escape(b.name)}/$path") } else { (scheme, "${b.name}.$host", "$base/$path") }
+}
+
+/// Query parameters in their canonical form: encoded, then sorted.
+fn canonical_query(query: Vec<(str, str)>) -> str {
+    let pairs: Vec<(str, str)> = []
+    for (name, value) in query { pairs.push((escape(name), escape(value))) }
+    pairs.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let out: Vec<str> = []
+    for (name, value) in pairs { out.push("$name=$value") }
+    std.text.join(out, "&")
+}
+
+/// `20060102T150405Z`
+fn stamp(t: std.time.Timestamp) -> str { std.time.format_civil(std.time.utc(t), "%Y%m%dT%H%M%SZ") }
+
+fn hmac(key: [u8], text: str) -> Vec<u8> {
+    let sum = std.crypto.hmac_sha256(key, std.bytes.of_str(text))
+    sum[0..32].to_vec()
+}
+
+/// A header value without outer spaces, and with one space where there were several.
+fn canonical_value(value: str) -> str {
+    let out = value.trim().clone()
+    while out.contains("  ") { out = out.replace("  ", " ") }
+    out
+}
+
+/// The `Authorization` header of a request; `headers` are its signed ones, sorted, in small letters.
+fn signature(b: Bucket, method: str, path: str, query: str, headers: Vec<(str, str)>, now: str) -> str {
+    let lines: str = ""
+    let names: Vec<str> = []
+    let sum = ""
+    for (name, value) in headers {
+        lines.push("$name:${canonical_value(value)}\n")
+        names.push(name.clone())
+        if name == "x-amz-content-sha256" { sum = value.clone() }
+    }
+    let signed = std.text.join(names, ";")
+    let request = "$method\n$path\n$query\n$lines\n$signed\n$sum"
+    "AWS4-HMAC-SHA256 Credential=${b.access_key}/${now[0..8]}/${b.zone}/s3/aws4_request, SignedHeaders=$signed, Signature=${signed_text(b, now, request)}"
+}
+
+/// The signature of a request in its canonical form.
+fn signed_text(b: Bucket, now: str, request: str) -> str {
+    let day = now[0..8].clone()
+    let text = "AWS4-HMAC-SHA256\n$now\n$day/${b.zone}/s3/aws4_request\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(request)))}"
+    let key = hmac(hmac(hmac(hmac(std.bytes.of_str("AWS4${b.secret_key}"), day), b.zone), "s3"), "aws4_request")
+    std.enc.hex_str(hmac(key, text))
+}
+
+/// The longest a signed address may last, in seconds.
+pub const MAX_PRESIGN_SECONDS: u64 = 604_800
+
+/// An address from which anyone can read `key` for `seconds`, at least 1 and at most [[MAX_PRESIGN_SECONDS]]. `query` has
+/// what the service should answer with, such as `response-content-type`.
+pub fn presign_get(b: Bucket, key: str, seconds: u64, now: std.time.Timestamp, query: Vec<(str, str)>) -> str fails { Failed } {
+    b.check()?
+    let (scheme, host, path) = place(b, key)
+    let time = stamp(now)
+    let all = query.clone()
+    all.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256"))
+    all.push(("X-Amz-Credential", "${b.access_key}/${time[0..8]}/${b.zone}/s3/aws4_request"))
+    all.push(("X-Amz-Date", time.clone()))
+    all.push(("X-Amz-Expires", "${std.num.max(1, std.num.min(seconds, MAX_PRESIGN_SECONDS))}"))
+    if b.session_token != "" { all.push(("X-Amz-Security-Token", b.session_token.clone())) }
+    all.push(("X-Amz-SignedHeaders", "host"))
+    let asked = canonical_query(all)
+    let request = "GET\n$path\n$asked\nhost:$host\n\nhost\nUNSIGNED-PAYLOAD"
+    "$scheme://$host$path?$asked&X-Amz-Signature=${signed_text(b, time, request)}"
+}
