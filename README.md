@@ -62,7 +62,13 @@ blood test
 tests/minio.sh
 ```
 
-The second starts a MinIO server on 127.0.0.1 with made-up keys, runs the live test and stops the server. It needs `minio` and `mc`.
+The second starts a MinIO server on 127.0.0.1 with made-up keys, runs the live tests and stops the server. It needs `minio` and the `aws` command.
+
+```bash
+AWS_PROFILE=PROFILE tests/aws.sh BUCKET REGION
+```
+
+This runs the live tests against an AWS bucket over HTTPS. Its objects go under a new prefix in `blood-s3-test/`, and it removes them at the end. The script lists the permissions that the keys need.
 
 It has been tested with MinIO over `http://`, not with AWS or over HTTPS.
 

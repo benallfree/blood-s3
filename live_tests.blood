@@ -1,71 +1,110 @@
 namespace s3
 
-// Runs against a real service when S3_TEST_ENDPOINT, S3_TEST_BUCKET, S3_TEST_KEY and S3_TEST_SECRET are set.
-// tests/minio.sh starts one on this machine. The bucket has to be empty and only for tests.
+// These run against a real service when tests/live.sh sets the S3_TEST_ variables, and do nothing otherwise.
+// tests/minio.sh runs them against a server on this machine and tests/aws.sh against AWS.
+// Every key starts with S3_TEST_PREFIX, so the bucket's other objects are left alone.
 
 priv fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
+/// The bucket from the settings, or nothing when they aren't there.
+priv fn real_bucket(sign_body: bool) -> Option<Bucket> needs { std.sys.Env } {
+    let endpoint = setting("S3_TEST_ENDPOINT")
+    if endpoint == "" { return .None }
+    .Some(Bucket {
+        name: setting("S3_TEST_BUCKET"), zone: setting("S3_TEST_REGION"), endpoint
+        access_key: setting("S3_TEST_KEY"), secret_key: setting("S3_TEST_SECRET"), session_token: setting("S3_TEST_TOKEN")
+        path_style: setting("S3_TEST_PATH_STYLE") == "1", sign_body, part_size: 5_242_880
+    })
+}
+
+/// Only a server on this machine gets plain HTTP and a private address.
+priv fn client_config() -> http.ClientFetchConfig needs { std.sys.Env } {
+    let local = setting("S3_TEST_ENDPOINT").starts_with("http://")
+    http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+}
+
+/// Goes through every operation on objects whose keys start with `at`, and removes them.
+priv fn exercise(b: Bucket, at: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } fails { Failed, std.sys.IoError, http.ClientError } {
+    assert list(b, at)?.len() == 0
+    let odd = "${at}a b/+&=?%~é<\"'>/x.txt"
+    put(b, odd, b"hello world", PutOptions { content_type: "text/plain", metadata: [("note", "two  words")] })?
+    assert get(b, odd)? == b"hello world".to_vec()
+    assert get_range(b, odd, 6, 11)? == b"world".to_vec()
+    assert (try get_range(b, odd, 6, 20)).is_err()
+    let info = head(b, odd)?
+    assert info.size == 11 && info.content_type == "text/plain" && info.metadata.len() == 1 && info.metadata[0].0 == "note"
+    let age = std.sys.Clock.wall().ns - info.modified.ns
+    assert age > -5_000_000_000 && age < 60_000_000_000
+    put(b, "${at}empty", [], PutOptions {})?
+    assert head(b, "${at}empty")?.size == 0 && get(b, "${at}empty")?.len() == 0
+    copy_object(b, odd, "${at}copy/a b+&é")?
+    assert get(b, "${at}copy/a b+&é")? == b"hello world".to_vec() && head(b, "${at}copy/a b+&é")?.content_type == "text/plain"
+
+    let gone = try get(b, "${at}nothing")
+    assert gone is .Err(e) && e.is_missing() && e.code == "NoSuchKey"
+    assert (try head(b, "${at}nothing")) is .Err(h) && h.is_missing()
+
+    // Three parts, from memory and from a file.
+    let big: Vec<u8> = [((i * 31 + i / 4096) & 255).to_u8() for i in 0u64..11_000_000]
+    put(b, "${at}big/memory", big, PutOptions {})?
+    let temp = std.test.TempDir.with_prefix("s3-")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let path = "${temp.path()}/big"
+    std.sys.Fs.write(path, big)?
+    put_file(b, "${at}big/file", path, PutOptions {})?
+    assert get(b, "${at}big/memory")? == big && get(b, "${at}big/file")? == big
+    assert head(b, "${at}big/file")?.etag.contains("-3")
+
+    // An upload that is dropped leaves nothing.
+    let u = Upload.start(b, "${at}dropped", PutOptions {})?
+    u.part(b, b"abc")?
+    u.abort(b)
+    assert (try head(b, "${at}dropped")).is_err()
+
+    let url = presign_get(b, odd, 60, std.sys.Clock.wall(), [("response-content-type", "text/csv")])?
+    let read = http.Client.get(url)?
+    assert read.status == 200 && read.body == b"hello world".to_vec() && (read.header("content-type") ?? "") == "text/csv"
+
+    let keys = list(b, at)?
+    assert keys.len() == 5 && keys[0].key == odd && keys[0].size == 11 && list(b, "${at}big/")?.len() == 2
+    for x in keys { delete(b, x.key)? }
+    delete(b, "${at}nothing")?
+    assert list(b, at)?.len() == 0
+
+    let wrong = b.clone()
+    wrong.secret_key = "wrong"
+    assert (try list(wrong, at)) is .Err(w) && w.status == 403 && w.code == "SignatureDoesNotMatch"
+}
+
 test "a real service keeps, lists, copies and deletes objects" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let endpoint = setting("S3_TEST_ENDPOINT")
-        if endpoint == "" { return }
-        for sign_body in [false, true] {
-            let b = Bucket { name: setting("S3_TEST_BUCKET"), zone: "us-east-1", endpoint: endpoint.clone(), access_key: setting("S3_TEST_KEY"), secret_key: setting("S3_TEST_SECRET"), path_style: true, sign_body, part_size: 5_242_880 }
-            assert list(b, "")?.len() == 0
-            let odd = "a b/+&=?%~é<\"'>/x.txt"
-            put(b, odd, b"hello world", PutOptions { content_type: "text/plain", metadata: [("note", "two  words")] })?
-            assert get(b, odd)? == b"hello world".to_vec()
-            assert get_range(b, odd, 6, 11)? == b"world".to_vec()
-            assert (try get_range(b, odd, 6, 20)).is_err()
-            let info = head(b, odd)?
-            assert info.size == 11 && info.content_type == "text/plain" && info.metadata.len() == 1 && info.metadata[0].0 == "note"
-            let age = std.sys.Clock.wall().ns - info.modified.ns
-            assert age > -5_000_000_000 && age < 60_000_000_000
-            put(b, "empty", [], PutOptions {})?
-            assert head(b, "empty")?.size == 0 && get(b, "empty")?.len() == 0
-            copy_object(b, odd, "copy/$odd")?
-            assert get(b, "copy/$odd")? == b"hello world".to_vec() && head(b, "copy/$odd")?.content_type == "text/plain"
-
-            let gone = try get(b, "nothing")
-            assert gone is .Err(e) && e.is_missing() && e.code == "NoSuchKey"
-            assert (try head(b, "nothing")) is .Err(h) && h.is_missing()
-
-            // Three parts, from memory and from a file.
-            let big: Vec<u8> = [((i * 31 + i / 4096) & 255).to_u8() for i in 0u64..11_000_000]
-            put(b, "big/memory", big, PutOptions {})?
-            let temp = std.test.TempDir.with_prefix("s3-")?
-            defer std.test.TempDir.close_quiet(move temp)
-            let path = "${temp.path()}/big"
-            std.sys.Fs.write(path, big)?
-            put_file(b, "big/file", path, PutOptions {})?
-            assert get(b, "big/memory")? == big && get(b, "big/file")? == big
-            assert head(b, "big/file")?.etag.contains("-3")
-
-            // An upload that is dropped leaves nothing.
-            let u = Upload.start(b, "dropped", PutOptions {})?
-            u.part(b, b"abc")?
-            u.abort(b)
-            assert (try head(b, "dropped")).is_err()
-
-            let url = presign_get(b, odd, 60, std.sys.Clock.wall(), [("response-content-type", "text/csv")])?
-            let read = http.Client.get(url)?
-            assert read.status == 200 && read.body == b"hello world".to_vec() && (read.header("content-type") ?? "") == "text/csv"
-
-            let keys = list(b, "")?
-            assert keys.len() == 5 && keys[0].key == odd && keys[0].size == 11 && list(b, "big/")?.len() == 2
-            for x in keys { delete(b, x.key)? }
-            delete(b, "nothing")?
-            assert list(b, "")?.len() == 0
-
-            let wrong = b.clone()
-            wrong.secret_key = "wrong"
-            assert (try list(wrong, "")) is .Err(w) && w.status == 403 && w.code == "SignatureDoesNotMatch"
+    provide { std.sys.Host } {
+        provide { http.DnsLookup, http.ClientFetch(client_config()) } {
+            let .Some(b) = real_bucket(false) else { return }
+            exercise(b, "${setting("S3_TEST_PREFIX")}plain/")?
+            std.sys.Stdio.eprintln("live: plain passed")
         }
-        // More than one page of the list.
-        let b = Bucket { name: setting("S3_TEST_BUCKET"), zone: "us-east-1", endpoint, access_key: setting("S3_TEST_KEY"), secret_key: setting("S3_TEST_SECRET"), path_style: true }
-        for i in 0..1100 { put(b, "many/${std.text.show(10000 + i)}", b"x", PutOptions {})? }
-        let many = list(b, "many/")?
-        assert many.len() == 1100 && many[0].key == "many/10000" && many[1099].key == "many/11099"
-        for x in many { delete(b, x.key)? }
+    }
+}
+
+test "a real service takes requests whose signature covers the body" {
+    provide { std.sys.Host } {
+        provide { http.DnsLookup, http.ClientFetch(client_config()) } {
+            let .Some(b) = real_bucket(true) else { return }
+            exercise(b, "${setting("S3_TEST_PREFIX")}signed/")?
+            std.sys.Stdio.eprintln("live: signed passed")
+        }
+    }
+}
+
+// tests/live.sh puts the 1100 objects there and removes them.
+test "a real service lists more than one page" {
+    provide { std.sys.Host } {
+        provide { http.DnsLookup, http.ClientFetch(client_config()) } {
+            let .Some(b) = real_bucket(false) else { return }
+            let at = "${setting("S3_TEST_PREFIX")}many/"
+            let many = list(b, at)?
+            assert many.len() == 1100 && many[0].key == "${at}10000" && many[1099].key == "${at}11099"
+            std.sys.Stdio.eprintln("live: many passed")
+        }
     }
 }
