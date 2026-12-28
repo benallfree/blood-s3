@@ -4,9 +4,32 @@ A client for S3 and services with the same API, for Blood 0.0.25: whole and mult
 
 HTTPS goes through Blood's own TLS and cryptography, which its authors mark as unaudited and not for production.
 
-## Use
+## Install
 
-Add these to `package.blood`, then run `blood pkg lock`. The grants are for the packages that `s3` uses.
+Blood asks you to approve what the package's own dependencies may use. Add this to your `package.blood` first:
+
+```blood
+grants: [
+    Grant { via: ["s3", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["s3", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["s3", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["s3", "http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+Then install it from the command line or by hand.
+
+### Command line
+
+```bash
+blood pkg add github:benallfree/blood-s3@v0.1.1 --name s3 --caps Clock,Fs,Net,Process,Random,Scheduler
+```
+
+This adds the package to `package.blood` and records the exact commit in `package.lock`.
+
+### By hand
+
+Add this to `package.blood`, next to the `grants`:
 
 ```blood
 deps: [
@@ -19,13 +42,11 @@ deps: [
         caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
 ]
-grants: [
-    Grant { via: ["s3", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["s3", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["s3", "http", "tls"], caps: [.Fs] }
-    Grant { via: ["s3", "http", "tls.io"], caps: [.Fs, .Net] }
-]
 ```
+
+Then run `blood pkg lock`.
+
+## Use
 
 ```blood
 // Where the objects are, and the keys to sign with.
