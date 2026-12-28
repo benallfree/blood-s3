@@ -60,6 +60,33 @@ test "a bucket needs its settings and a request its key" {
     }
 }
 
+test "parts are large enough for the data to fit in 10,000 of them" {
+    let b = bucket()
+    assert b.part_for(0)? == 8_388_608
+    assert b.part_for(83_886_080_000)? == 8_388_608
+    assert b.part_for(83_886_080_001)? == 8_388_609
+    // 5 TiB
+    let size: u64 = 5_497_558_138_880
+    let part = b.part_for(size)?
+    assert part * 10_000 >= size && (part - 1) * 10_000 < size
+}
+
+test "a part size of 0 is refused before anything is sent" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200 })) } {
+        let b = bucket()
+        b.part_size = 0
+        assert (try put(b, "a", b"hello", PutOptions {})) is .Err(e) && e.message == "the part size is 0"
+        assert (try put(b, "a", [], PutOptions {})).is_err()
+        let temp = std.test.TempDir.with_prefix("s3-")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/a"
+        std.sys.Fs.write(path, b"hello".to_vec())?
+        let stored: Option<()> = try put_file(b, "a", path, PutOptions {})
+        assert stored.is_none()
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
 test "refusals say what the service said" {
     let body = "<Error><Code>AccessDenied</Code><Message>No &amp; no</Message></Error>"
     let config = http.ClientStubConfig.empty()

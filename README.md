@@ -6,16 +6,24 @@ HTTPS goes through Blood's own TLS and cryptography, which its authors mark as u
 
 ## Use
 
+Add these to `package.blood`, then run `blood pkg lock`. The grants are for the packages that `s3` uses.
+
 ```blood
 deps: [
     Dep {
         name: "s3"
         source: .Git {
             url: "https://github.com/benallfree/blood-s3.git"
-            rev: "COMMIT"
+            tag: "v0.1.1"
         }
         caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
+]
+grants: [
+    Grant { via: ["s3", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["s3", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["s3", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["s3", "http", "tls.io"], caps: [.Fs, .Net] }
 ]
 ```
 
@@ -48,7 +56,7 @@ Functions need `std.sys.Clock` and `http.Client`, and the program chooses the cl
 - For a service on this machine, provide `http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })` and set `path_style` on the bucket.
 - For retries, add Blood's `http.Client.Retry` layer. This package sends each request once.
 
-`put` and `put_file` upload in parts from `part_size` (8 MiB). `Upload` does the same step by step, for data that is made while it is sent. `Failed` has the HTTP status, the service's code and its message, and `is_missing` says whether the object isn't there.
+`put` and `put_file` upload in parts from `part_size` (8 MiB), and use larger parts for data that would need more than 10,000. `Upload` sends each part as you give it, for data that is made while it is sent. `Failed` has the HTTP status, the service's code and its message, and `is_missing` says whether the object isn't there.
 
 Reads hold the whole object in memory, up to 4 GiB; use `get_range` for larger ones. Parts go up one after another.
 
