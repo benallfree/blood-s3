@@ -22,7 +22,7 @@ Then install it from the command line or by hand.
 ### Command line
 
 ```bash
-blood pkg add github:benallfree/blood-s3@v0.1.1 --name s3 --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:bloodhq/s3@v0.1.1 --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 This adds the package to `package.blood` and records the exact commit in `package.lock`.
@@ -36,7 +36,7 @@ deps: [
     Dep {
         name: "s3"
         source: .Git {
-            url: "https://github.com/benallfree/blood-s3.git"
+            url: "https://github.com/bloodhq/s3.git"
             tag: "v0.1.1"
         }
         caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
