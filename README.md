@@ -7,14 +7,39 @@ HTTPS goes through Blood's own TLS and cryptography, which its authors mark as u
 ## Use
 
 ```blood
-Dep { name: "s3", source: .Git { url: "https://github.com/benallfree/blood-s3.git", rev: "COMMIT" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+deps: [
+    Dep {
+        name: "s3"
+        source: .Git {
+            url: "https://github.com/benallfree/blood-s3.git"
+            rev: "COMMIT"
+        }
+        caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+]
 ```
 
 ```blood
-let b = s3.Bucket { name: "backups", zone: "us-east-1", endpoint: "https://s3.us-east-1.amazonaws.com", access_key, secret_key }
-s3.put(b, "a/b.txt", b"hello", s3.PutOptions { content_type: "text/plain" })?
-let data = s3.get(b, "a/b.txt")?
-for x in s3.list(b, "a/")? { std.sys.Stdio.eprintln("${x.key} ${x.size}") }
+// Where the objects are, and the keys to sign with.
+let bucket = s3.Bucket {
+    name: "backups"
+    zone: "us-east-1"
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    access_key: std.os.env("AWS_ACCESS_KEY_ID")?
+    secret_key: std.os.env("AWS_SECRET_ACCESS_KEY")?
+}
+
+// Upload an object.
+let options = s3.PutOptions { content_type: "text/plain" }
+s3.put(bucket, "a/b.txt", b"hello", options)?
+
+// Read it back.
+let data = s3.get(bucket, "a/b.txt")?
+
+// List the objects whose names start with "a/".
+for object in s3.list(bucket, "a/")? {
+    std.sys.Stdio.eprintln("${object.key} ${object.size}")
+}
 ```
 
 Functions need `std.sys.Clock` and `http.Client`, and the program chooses the client:
